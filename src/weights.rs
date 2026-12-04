@@ -390,12 +390,12 @@ impl<'a> Weights<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn madvise(p: usize, n: usize, advice: i32) {
     unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
     unsafe { madvise(p as *mut _, n, advice) };
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn madvise(_: usize, _: usize, _: i32) {}
 
 /// Windows counts the file pages a process has touched as its memory, so a model on the card looked loaded twice in
@@ -413,15 +413,62 @@ pub fn trim_working_set() {
 }
 
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
+/// Reads `[p, p + n)` into the page cache ahead of use. Linux and macOS ask with MADV_WILLNEED, Windows with
+/// `PrefetchVirtualMemory`; before this, `Prefetch` did nothing off Linux and a cold prefill waited on every page.
+/// Neither call faults on a range that is no longer mapped: an advisory read must never take the process down.
 pub fn will_need(p: usize, n: usize) {
-    // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a 4 MB
-    // window read 25% of a file). The window is read_ahead_kb, 128 KB unless the system or the file system raised it.
-    let (mut a, end) = (p & !4095, p + n);
-    while a < end {
-        let l = (end - a).min(128 << 10);
-        madvise(a, l, 3);
-        a += l;
+    #[cfg(target_os = "linux")]
+    {
+        // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a
+        // 4 MB window read 25% of a file). The window is read_ahead_kb, 128 KB unless the system or the file system
+        // raised it.
+        let (mut a, end) = (p & !4095, p + n);
+        while a < end {
+            let l = (end - a).min(128 << 10);
+            madvise(a, l, 3);
+            a += l;
+        }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let (mut a, end) = (p & !4095, p + n);
+        while a < end {
+            let l = (end - a).min(128 << 10);
+            madvise(a, l, 3);
+            a += l;
+        }
+    }
+    #[cfg(windows)]
+    { let _ = prefetch_ranges(&[(p, n)]); }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    { let _ = (p, n); }
+}
+
+/// `will_need` for many ranges at once: Windows takes them in one call, so a prefetch of a whole layer's experts
+/// queues every read together instead of one range at a time.
+pub fn will_need_ranges(rs: &[(usize, usize)]) {
+    #[cfg(windows)]
+    { let _ = prefetch_ranges(rs); }
+    #[cfg(not(windows))]
+    { for &(p, n) in rs { will_need(p, n); } }
+}
+
+/// `PrefetchVirtualMemory` (Windows 8 and later): asks the memory manager to bring `rs` into RAM now. It returns
+/// FALSE for a range it cannot prefetch and never raises, which is what an advisory read needs.
+#[cfg(windows)]
+fn prefetch_ranges(rs: &[(usize, usize)]) -> bool {
+    #[repr(C)]
+    struct MemoryRangeEntry { address: *mut std::ffi::c_void, bytes: usize }
+    unsafe extern "system" {
+        fn PrefetchVirtualMemory(process: isize, count: usize, ranges: *const MemoryRangeEntry, flags: u32) -> i32;
+        fn GetCurrentProcess() -> isize;
+    }
+    if rs.is_empty() { return true; }
+    let entries: Vec<MemoryRangeEntry> =
+        rs.iter().map(|&(p, n)| MemoryRangeEntry { address: p as *mut std::ffi::c_void, bytes: n }).collect();
+    // SAFETY: the entries describe mappings this process holds, and the call is documented not to raise on a bad
+    // range (it fails the whole batch instead).
+    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_ptr(), 0) != 0 }
 }
 
 /// Bytes of the GGUF files this process has mapped now.
@@ -670,18 +717,23 @@ pub fn cold(b: &[u8]) {
 /// larger than RAM keeps room there for the experts it still reads from the host. STRATA_NO_PAGEOUT turns it off.
 pub fn drop_cached(b: &[u8]) {
     if fits_ram() || std::env::var_os("STRATA_NO_PAGEOUT").is_some() { return cold(b); }
-    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
-    if e > a { madvise(a, e - a, 21); }
+    // MADV_PAGEOUT is Linux-only; elsewhere `cold` is the strongest available hint.
+    #[cfg(target_os = "linux")]
+    {
+        let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+        if e > a { madvise(a, e - a, 21); }
+    }
+    #[cfg(not(target_os = "linux"))]
+    { cold(b) }
 }
 
 /// Reads ranges of mapped weights into the page cache from a background thread (`will_need`), in the order sent, so
 /// a cold read keeps many drive reads in flight instead of one page fault at a time. Dropping it joins the thread.
 pub struct Prefetch { tx: Option<std::sync::mpsc::Sender<Vec<(usize, usize)>>>, th: Option<std::thread::JoinHandle<()>> }
-
 impl Prefetch {
     pub fn start() -> Prefetch {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<(usize, usize)>>();
-        let th = std::thread::spawn(move || for rs in rx { for (p, n) in rs { will_need(p, n); } });
+        let th = std::thread::spawn(move || for rs in rx { will_need_ranges(&rs); });
         Prefetch { tx: Some(tx), th: Some(th) }
     }
     /// (address, bytes) ranges of mapped weights.

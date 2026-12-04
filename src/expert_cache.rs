@@ -5,11 +5,33 @@
 use crate::backend::{Backend, Buf};
 use crate::model::Model;
 use crate::quant::GgmlType;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
 const KEEP: f32 = 0.95;
 const LONG_KEEP: f32 = 0.999;
+
+/// A swap must gain this ratio in per-layer probability, plus a floor: a miss and a hit are only worth exchanging
+/// when the incoming expert is clearly hotter, or the cache thrashes on near ties.
+const SWAP_RATIO: f32 = 1.5;
+const SWAP_MIN: f32 = 0.0016;
+
+/// Saved profile format: magic, version, a fingerprint of the model's routing shape, and per-layer probabilities
+/// for decode and for prefill. A bare f32 array (the format before v2) still loads as decode counts.
+const PROFILE_MAGIC: [u8; 6] = *b"STRAPF";
+const PROFILE_VERSION: u16 = 2;
+const PROFILE_HEADER: usize = 48;
+/// Tokens of decode routing the saved profile averages over. Longer than a session, so one long run moves it and
+/// a short chat barely does; capped, so the profile follows a model used for months.
+const DECODE_HORIZON: f64 = 200_000.0;
+/// The same for prefill routing: prompts vary more, so it remembers less.
+const PROMPT_HORIZON: f64 = 50_000.0;
+/// A legacy profile (bare counts, no header) starts with this much prior weight, so a first run blends with it
+/// instead of replacing it.
+const LEGACY_PRIOR: f64 = 20_000.0;
+/// Tokens between two writes of the profile during a run, so a crash or a kill keeps what was learned.
+const SAVE_EVERY: f64 = 20_000.0;
 
 pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 
@@ -43,6 +65,23 @@ pub struct ExpertCache {
     steady: f32,
     /// None under `STRATA_FIXED_EXPERTS`: placement ignores and keeps the saved profile and never adapts.
     profile: Option<PathBuf>,
+    /// Identity of the model the profile path belongs to (arch, routing shape, name).
+    fingerprint: u64,
+    /// Layers of the whole model, which the profile file covers: a cache for one part of a `--device` split holds
+    /// fewer and updates only its own.
+    total_layers: usize,
+    /// The profile as loaded. `save_profile` blends into a copy of it, so a periodic save and the final one are
+    /// idempotent and never double-count.
+    saved: Option<Profile>,
+    /// This run's routing counts, undecayed, for the profile written at the end (decode and prefill separately).
+    run_dec: Vec<f32>,
+    run_prompt: Vec<f32>,
+    /// Routed tokens this run: the weight of the run in the blend, and the periodic-save trigger.
+    run_dec_tokens: f64,
+    run_pre_tokens: f64,
+    /// `run_dec_tokens + run_pre_tokens` at the last write: the next one happens only after more routing.
+    saved_at: std::cell::Cell<f64>,
+    next_save: f64,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
     pub swaps: usize,
@@ -61,6 +100,148 @@ pub fn cache_dir() -> PathBuf {
 fn profile_path(m: &Model) -> PathBuf {
     let (c, n) = (&m.cfg, m.w.g.tensors.len());
     cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert))
+}
+
+/// A saved routing profile: per layer, the probability that a token routes to each expert, for decode and for
+/// prefill separately. Placement reads decode (the phase that pays a serial miss); prefill feeds the staging order.
+#[derive(Clone)]
+struct Profile {
+    decode: Vec<f32>,
+    prompt: Vec<f32>,
+    /// Tokens of routing each average covers (`min(real, horizon)`), the weight of the old values in a blend.
+    decode_seen: f64,
+    prompt_seen: f64,
+}
+
+impl Profile {
+    fn empty(n_layer: usize, n_expert: usize) -> Profile {
+        Profile { decode: vec![0.0; n_layer * n_expert], prompt: vec![0.0; n_layer * n_expert],
+                  decode_seen: 0.0, prompt_seen: 0.0 }
+    }
+
+    /// Fold this run's routing into the saved average. `moe[il]` is false for a layer another cache holds (a model
+    /// split over devices), whose values stay as the file has them.
+    fn blend(&mut self, run_dec: &[f32], run_pre: &[f32], dec_tokens: f64, pre_tokens: f64, n_expert: usize, moe: &[bool]) {
+        blend_one(&mut self.decode, &mut self.decode_seen, run_dec, dec_tokens, n_expert, moe, DECODE_HORIZON);
+        blend_one(&mut self.prompt, &mut self.prompt_seen, run_pre, pre_tokens, n_expert, moe, PROMPT_HORIZON);
+    }
+}
+
+/// Per layer: `saved <- (1 - a) * saved + a * run`, with `a` the share of the horizon this run supplies. A layer the
+/// file has no data for has `seen == 0`, so `a == 1` and it starts from this run.
+fn blend_one(saved: &mut [f32], seen: &mut f64, run: &[f32], tokens: f64, n_expert: usize, moe: &[bool], horizon: f64) {
+    if tokens <= 0.0 { return; }
+    let mut cur = run.to_vec();
+    cur.resize(saved.len(), 0.0);
+    normalize_layers(&mut cur, n_expert);
+    let old = seen.min(horizon);
+    let a = (tokens / (tokens + old)).clamp(0.0, 1.0) as f32;
+    for (il, &held) in moe.iter().enumerate() {
+        if !held { continue; }
+        let r = il * n_expert..(il + 1) * n_expert;
+        for i in r.clone() { saved[i] = (1.0 - a) * saved[i] + a * cur[i]; }
+        // f32 rounding drifts a distribution off 1; renormalise so layers stay comparable.
+        let s: f32 = saved[r.clone()].iter().sum();
+        if s > 0.0 { for i in r { saved[i] /= s; } }
+    }
+    *seen = (old + tokens).min(horizon);
+}
+
+/// Makes every layer's slice sum to 1 (a layer with no counts stays at zero).
+fn normalize_layers(v: &mut [f32], n_expert: usize) {
+    for l in v.chunks_mut(n_expert.max(1)) {
+        let s: f32 = l.iter().sum();
+        if s > 0.0 { for x in l { *x /= s; } }
+    }
+}
+
+fn fnv1a(mut h: u64, b: &[u8]) -> u64 {
+    for &x in b { h ^= x as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+    h
+}
+
+/// Identity of the routing this profile describes: the same model in another quant shares it (routing follows the
+/// weights, not their rounding), another model with the same shape does not.
+fn fingerprint(m: &Model) -> u64 {
+    let c = &m.cfg;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a(h, c.arch.as_bytes());
+    for v in [c.n_layer as u64, c.n_expert as u64, c.n_expert_used as u64, c.n_embd as u64, c.n_ff_exp as u64] {
+        h = fnv1a(h, &v.to_le_bytes());
+    }
+    if let Some(s) = m.w.g.get("general.name").ok().and_then(|v| v.as_str()) { h = fnv1a(h, s.as_bytes()); }
+    h
+}
+
+fn read_floats(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()
+}
+
+fn sane(v: &[f32]) -> bool { v.iter().all(|x| x.is_finite() && *x >= 0.0) }
+
+/// Reads the profile for a cache of `n_layers` layers, or None when it is missing, corrupt, from another model, or
+/// of another shape. A file without the header is the pre-v2 bare count array.
+fn load_profile(path: &Path, n_layers: usize, n_expert: usize, fp: u64) -> Option<Profile> {
+    let b = std::fs::read(path).ok()?;
+    let n = n_layers.checked_mul(n_expert)?;
+    if b.len() >= PROFILE_HEADER && b.starts_with(&PROFILE_MAGIC) {
+        let version = u16::from_le_bytes(b[6..8].try_into().ok()?);
+        if version != PROFILE_VERSION { return None; }
+        let file_fp = u64::from_le_bytes(b[12..20].try_into().ok()?);
+        let nl = u32::from_le_bytes(b[20..24].try_into().ok()?) as usize;
+        let ne = u32::from_le_bytes(b[24..28].try_into().ok()?) as usize;
+        let flags = u32::from_le_bytes(b[28..32].try_into().ok()?);
+        // The cache may hold the MTP layer the file was written without (or the other way round): pad or ignore.
+        if file_fp != fp || ne != n_expert || (nl != n_layers && nl + 1 != n_layers) { return None; }
+        let has_prompt = flags & 1 != 0;
+        let file_n = nl * ne;
+        let need = PROFILE_HEADER + 4 * file_n * if has_prompt { 2 } else { 1 };
+        if b.len() < need { return None; }
+        let mut decode = read_floats(&b[PROFILE_HEADER..PROFILE_HEADER + 4 * file_n]);
+        let mut prompt = if has_prompt { read_floats(&b[PROFILE_HEADER + 4 * file_n..need]) } else { vec![0.0; file_n] };
+        if !sane(&decode) || !sane(&prompt) { return None; }
+        decode.resize(n, 0.0);
+        prompt.resize(n, 0.0);
+        normalize_layers(&mut decode, n_expert);
+        normalize_layers(&mut prompt, n_expert);
+        let seen = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as f64;
+        return Some(Profile { decode, prompt, decode_seen: seen(32), prompt_seen: seen(40) });
+    }
+    // Pre-v2: a bare array of counts, one layer after the other.
+    if b.len() < 4 * n { return None; }
+    let mut decode = read_floats(&b[..4 * n]);
+    if !sane(&decode) { return None; }
+    normalize_layers(&mut decode, n_expert);
+    Some(Profile { decode, prompt: vec![0.0; n], decode_seen: LEGACY_PRIOR, prompt_seen: 0.0 })
+}
+
+/// Writes through a temporary file and a rename, so a crash leaves either the old profile or the new one. Windows
+/// refuses to rename onto an existing file, so the destination is removed first (the window loses the profile,
+/// never corrupts it).
+fn write_profile(path: &Path, p: &Profile, n_layers: usize, n_expert: usize, fp: u64) -> anyhow::Result<()> {
+    let mut out = Vec::with_capacity(PROFILE_HEADER + 8 * n_layers * n_expert);
+    out.extend_from_slice(&PROFILE_MAGIC);
+    out.extend_from_slice(&PROFILE_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    out.extend_from_slice(&fp.to_le_bytes());
+    out.extend_from_slice(&(n_layers as u32).to_le_bytes());
+    out.extend_from_slice(&(n_expert as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // flags: the prompt array follows the decode one
+    let tokens = |v: f64| (v.max(0.0).min(u64::MAX as f64)) as u64;
+    out.extend_from_slice(&tokens(p.decode_seen).to_le_bytes());
+    out.extend_from_slice(&tokens(p.prompt_seen).to_le_bytes());
+    for x in p.decode.iter().chain(p.prompt.iter()) { out.extend_from_slice(&x.to_le_bytes()); }
+    if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&out)?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    if path.exists() { std::fs::remove_file(path)?; }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 impl ExpertCache {
@@ -94,20 +275,41 @@ impl ExpertCache {
         }
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
         let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
-        let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
-        let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
-            .filter(|b| b.len() >= 4 * c.n_layer * n)
-            .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let fp = fingerprint(m);
+        // The file covers the whole model, so a part of a split writes every layer and blends only its own.
+        let total_layers = c.n_layer + (n_layers > c.n_layer) as usize;
+        let (profile, saved) = match std::env::var_os("STRATA_FIXED_EXPERTS") {
+            Some(_) => (None, None),
+            None => { let p = profile_path(m); let s = load_profile(&p, total_layers, n, fp); (Some(p), s) }
+        };
         if let Some(p) = profile.as_ref().filter(|_| frac < 1.0) {
-            crate::say!("expert profile: {}{}", p.display(), if counts.is_empty() { " (none yet: written when the run ends)" } else { "" });
+            let what = match &saved {
+                None => " (none yet: written when the run ends)".to_string(),
+                Some(s) if s.decode_seen <= 0.0 => " (no decode routing yet: written when the run ends)".to_string(),
+                Some(s) => format!(" (decode {:.0} tokens, prefill {:.0})", s.decode_seen, s.prompt_seen),
+            };
+            crate::say!("expert profile: {}{}", p.display(), what);
         }
-        let mut long = counts;
-        long.resize(n_layers * n, 0.0);
-        // `counts` start from the profile at the size routing gives them in steady state (k experts per token, an
-        // adapt every 8 tokens), so the first tokens of a run do not move the placement more than later ones.
+        // Placement reads per-layer probabilities; `counts` and `long` hold the same shape at the size routing gives
+        // them in steady state (k experts per token, an adapt every 8 tokens), so the first tokens of a run do not
+        // move the placement more than later ones. `STRATA_PLACEMENT_MIX` adds the prefill probability: 0 places for
+        // decode (the phase that pays a serial miss), above 0 favours experts a prompt also routes to.
         let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
-        let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
+        let mix = std::env::var("STRATA_PLACEMENT_MIX").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        let mut scale = vec![0.0f32; n_layers * n];
+        if let Some(s) = &saved {
+            for il in 0..n_layers {
+                let r = il * n..(il + 1) * n;
+                let mut sum = 0.0f32;
+                for i in r.clone() {
+                    scale[i] = s.decode.get(i).copied().unwrap_or(0.0) + mix * s.prompt.get(i).copied().unwrap_or(0.0);
+                    sum += scale[i];
+                }
+                if sum > 0.0 { for i in r { scale[i] *= steady / sum; } }
+            }
+        }
+        let long = scale.clone();
+        let counts = scale;
 
         // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
         // Windows driver): on a failed allocation, free the pools and try a tenth less.
@@ -136,10 +338,19 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
-        // Initial fill: hottest first by profile; ties (and no profile) keep layer order.
+        let mut cache = ExpertCache {
+            pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, fingerprint: fp, total_layers, saved,
+            run_dec: vec![0.0; n_layers * n], run_prompt: vec![0.0; n_layers * n],
+            run_dec_tokens: 0.0, run_pre_tokens: 0.0, saved_at: std::cell::Cell::new(0.0), next_save: SAVE_EVERY, recorded: false, swaps: 0,
+        };
+        // Initial fill: hottest first by profile. Ties (a cold start, or experts the profile never saw) go
+        // breadth-first across layers (expert 0 of every layer, then expert 1, ...): every token routes through
+        // every layer, so spreading the slots beats filling the first layers and leaving the rest on the CPU.
         let mut order: Vec<usize> = (0..n_layers * n).filter(|&i| cache.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a]).then(a.cmp(&b)));
+        order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a])
+            .then((a % n).cmp(&(b % n)))
+            .then((a / n).cmp(&(b / n)))
+            .then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
         let mut room: Vec<usize> = cache.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[cache.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
@@ -224,15 +435,28 @@ impl ExpertCache {
     pub fn record(&mut self, il: usize, ids: &[i32]) {
         self.recorded = true;
         for &e in ids {
-            self.counts[il * self.n_expert + e as usize] += 1.0;
-            self.long[il * self.n_expert + e as usize] += 1.0;
+            let i = il * self.n_expert + e as usize;
+            self.counts[i] += 1.0;
+            self.long[i] += 1.0;
+            self.run_dec[i] += 1.0;
         }
     }
 
-    /// Routing of a prefill chunk, for `settle`.
+    /// Routing of a prefill chunk, for `settle` and for the prefill half of the saved profile.
     pub fn record_prompt(&mut self, il: usize, ids: &[i32]) {
-        for &e in ids { self.prompt[il * self.n_expert + e as usize] += 1.0; }
+        for &e in ids {
+            let i = il * self.n_expert + e as usize;
+            self.prompt[i] += 1.0;
+            self.run_prompt[i] += 1.0;
+        }
     }
+
+    /// Tokens this forward ran, counted once: `record` sees one layer's routing at a time, so counting there would
+    /// multiply the tokens by the layer count and the experts per token.
+    pub fn note_decode(&mut self, tokens: usize) { self.run_dec_tokens += tokens as f64; }
+
+    /// `note_decode` for a prefill chunk.
+    pub fn note_prefill(&mut self, tokens: usize) { self.run_pre_tokens += tokens as f64; }
 
     /// After a prefill: the prompt's routing joins `counts`, scaled back to steady-state size, and the placement
     /// follows. A long prompt still decides the placement the reply starts with.
@@ -297,26 +521,36 @@ impl ExpertCache {
         rs
     }
 
-    /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
+    /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts. Writes
+    /// the profile every `SAVE_EVERY` routed tokens, so a long serve keeps what it learned even if it is killed.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
-        self.swap(m, gpu, max_swaps)
+        self.swap(m, gpu, max_swaps)?;
+        if self.run_dec_tokens + self.run_pre_tokens >= self.next_save {
+            if let Err(e) = self.save_profile() { crate::say!("expert profile: not saved: {e:#}"); }
+            self.next_save = self.run_dec_tokens + self.run_pre_tokens + SAVE_EVERY;
+        }
+        Ok(())
     }
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
+        // The test compares per-layer probabilities, so a layer whose counts are still low (a fresh profile, a
+        // short run) swaps on the same terms as a settled one.
+        let psum: Vec<f32> = (0..self.layers.len())
+            .map(|il| self.counts[il * n..(il + 1) * n].iter().sum::<f32>().max(1e-6)).collect();
         for p in 0..self.pools.len() {
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
             smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
             let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
+            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] / psum[il] };
             smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
             let mut touched = Vec::new();
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
+                if self.counts[h] / psum[h / n] < SWAP_RATIO * cnt(slot, self) + SWAP_MIN { break; }
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
@@ -331,31 +565,24 @@ impl ExpertCache {
         Ok(())
     }
 
+    /// Folds this run's routing into the saved profile and writes it. Idempotent: it blends the run's cumulative
+    /// counts into the profile as loaded, so a periodic write and the final one agree. A run that recorded nothing
+    /// (a fully resident cache skips `record`) leaves the file alone (R2b).
     pub fn save_profile(&self) -> anyhow::Result<()> {
         let Some(profile) = &self.profile else { return Ok(()) };
-        // A run that recorded nothing (a fully resident cache skips `record`) leaves the saved profile alone: writing
-        // it back would at best repeat what was loaded and, on a first run without one, replace it with zeros (R2b).
-        if !self.recorded { return Ok(()); }
-        std::fs::create_dir_all(profile.parent().unwrap())?;
-        // Layers of other caches (a model split over devices) keep the counts their caches saved.
-        let existing: Vec<f32> = std::fs::read(profile).unwrap_or_default().chunks_exact(4)
-            .map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
-        let moe: Vec<bool> = self.layers.iter().map(|l| l.is_some()).collect();
-        let all = profile_update(&existing, self.n_expert, &self.long, &moe);
-        std::fs::write(profile, all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())?;
+        let total = self.run_dec_tokens + self.run_pre_tokens;
+        if !self.recorded || total <= self.saved_at.get() { return Ok(()); }
+        // Layers another cache holds (a split) keep the values the file has.
+        let mut moe = vec![false; self.total_layers];
+        for (il, l) in self.layers.iter().enumerate() { if l.is_some() && il < moe.len() { moe[il] = true; } }
+        let mut p = self.saved.clone().unwrap_or_else(|| Profile::empty(self.total_layers, self.n_expert));
+        p.decode.resize(self.total_layers * self.n_expert, 0.0);
+        p.prompt.resize(self.total_layers * self.n_expert, 0.0);
+        p.blend(&self.run_dec, &self.run_prompt, self.run_dec_tokens, self.run_pre_tokens, self.n_expert, &moe);
+        write_profile(profile, &p, self.total_layers, self.n_expert, self.fingerprint)?;
+        self.saved_at.set(total);
         Ok(())
     }
-}
-
-/// The counts to save: `existing` (the file's, other caches' layers included) with every layer this cache holds
-/// replaced by its `long` counts. Pure, so the "do not clobber the profile" rule is tested without a device.
-fn profile_update(existing: &[f32], n_expert: usize, long: &[f32], moe: &[bool]) -> Vec<f32> {
-    let mut all = existing.to_vec();
-    all.resize(all.len().max(long.len()), 0.0);
-    for (il, &held) in moe.iter().enumerate() {
-        if held { all[il * n_expert..(il + 1) * n_expert].copy_from_slice(&long[il * n_expert..(il + 1) * n_expert]); }
-    }
-    all
 }
 
 /// Keeps the `k` first elements of `v` in the order a stable sort by `cmp` gives, without sorting all of `v`.
@@ -384,7 +611,10 @@ mod tests {
             table_dev: Buf::new(0, 4 * n, ()),
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, fingerprint: 0,
+            total_layers: layers, saved: None, run_dec: vec![0.0; layers * n], run_prompt: vec![0.0; layers * n],
+            run_dec_tokens: 0.0, run_pre_tokens: 0.0, saved_at: std::cell::Cell::new(0.0), next_save: SAVE_EVERY,
+            recorded: false, swaps: 0 };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -423,31 +653,118 @@ mod tests {
         let before: Vec<u8> = [1.0f32; 8].iter().flat_map(|c| c.to_le_bytes()).collect();
         std::fs::write(&f, &before).unwrap();
 
-        // Two layers in the file, one held by this cache: the other one is another device's.
         let mut c = fake(1, 4, 4, Some(f.clone()));
         assert!(c.fully_resident());
         c.save_profile().unwrap();
         assert_eq!(std::fs::read(&f).unwrap(), before, "a run without a record must not rewrite the profile");
 
-        // A run that did record does write, and only for the layers this cache holds.
+        // A run that did record does write, with the routing as a per-layer distribution.
         c.record(0, &[1, 3]);
+        c.note_decode(2);
         c.save_profile().unwrap();
-        let after: Vec<f32> = std::fs::read(&f).unwrap().chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
-        assert_eq!(&after[..4], &[0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(&after[4..], &[1.0; 4], "the other layer still holds its saved counts");
+        let p = load_profile(&f, 1, 4, 0).expect("the cache just wrote a profile it can read back");
+        assert_eq!(p.decode, [0.0, 0.5, 0.0, 0.5]);
+        assert_eq!(p.decode_seen, 2.0);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// R2b: the merge keeps the counts of layers owned by another cache (a model split over devices).
+    /// The profile round-trips with its header, and a second write after more routing is a fresh blend, not a double
+    /// count of the first.
     #[test]
-    fn profile_update_keeps_other_caches_layers() {
-        let existing = [9.0f32; 8];
-        let long = [1.0f32; 8];
-        let all = profile_update(&existing, 4, &long, &[true, false]);
-        assert_eq!(&all[..4], &[1.0; 4]);
-        assert_eq!(&all[4..], &[9.0; 4]);
-        let longer = profile_update(&existing, 4, &[1.0; 12], &[true, false, true]);
-        assert_eq!(longer.len(), 12, "a longer profile grows without losing the file's counts");
+    fn profile_round_trips_and_periodic_saves_do_not_double_count() {
+        let d = std::env::temp_dir().join(format!("strata_rt_{}", std::process::id()));
+        let f = d.join("profile.f32");
+        let mut c = fake(2, 4, 0, Some(f.clone()));
+        c.fingerprint = 0x1234;
+        c.record(0, &[0, 0, 1]);
+        c.record(1, &[3]);
+        c.note_decode(4);
+        c.save_profile().unwrap();
+        let first = load_profile(&f, 2, 4, 0x1234).unwrap();
+        assert_eq!(first.decode, [2.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(first.decode_seen, 4.0);
+        // A second write with no new routing changes nothing.
+        c.save_profile().unwrap();
+        let again = load_profile(&f, 2, 4, 0x1234).unwrap();
+        assert_eq!(again.decode, first.decode);
+        assert_eq!(again.decode_seen, first.decode_seen);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A profile from another model (fingerprint), of another shape, or with a bad value is ignored rather than
+    /// loaded into the placement.
+    #[test]
+    fn profile_is_rejected_when_it_is_not_this_model() {
+        let d = std::env::temp_dir().join(format!("strata_rej_{}", std::process::id()));
+        let f = d.join("profile.f32");
+        let mut c = fake(1, 4, 0, Some(f.clone()));
+        c.fingerprint = 7;
+        c.record(0, &[0, 1, 2, 3]);
+        c.note_decode(4);
+        c.save_profile().unwrap();
+        assert!(load_profile(&f, 1, 4, 7).is_some());
+        assert!(load_profile(&f, 1, 4, 8).is_none(), "another model's fingerprint");
+        assert!(load_profile(&f, 3, 4, 7).is_none(), "another layer count");
+
+        // A NaN anywhere makes the whole file unusable: a placement sorted on it is garbage.
+        let mut b = std::fs::read(&f).unwrap();
+        let at = PROFILE_HEADER + 4;
+        b[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(&f, &b).unwrap();
+        assert!(load_profile(&f, 1, 4, 7).is_none());
+
+        // A truncated file too.
+        let b = std::fs::read(&f).unwrap();
+        std::fs::write(&f, &b[..PROFILE_HEADER + 4]).unwrap();
+        assert!(load_profile(&f, 1, 4, 7).is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A bare f32 array (the pre-v2 file) still loads, as decode counts, with a prior so the next run blends.
+    #[test]
+    fn legacy_profile_migrates() {
+        let d = std::env::temp_dir().join(format!("strata_legacy_{}", std::process::id()));
+        let f = d.join("profile.f32");
+        std::fs::create_dir_all(&d).unwrap();
+        let before: Vec<u8> = [1.0f32, 3.0, 0.0, 0.0].iter().flat_map(|c| c.to_le_bytes()).collect();
+        std::fs::write(&f, &before).unwrap();
+        let p = load_profile(&f, 1, 4, 0).expect("a bare array is the old format");
+        assert_eq!(p.decode, [0.25, 0.75, 0.0, 0.0]);
+        assert_eq!(p.decode_seen, LEGACY_PRIOR);
+        assert_eq!(p.prompt_seen, 0.0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A blend weights the run by the tokens it saw: a short run barely moves a long profile, a long one does.
+    #[test]
+    fn blend_weights_runs_by_tokens_and_keeps_other_layers() {
+        let mut p = Profile { decode: vec![1.0, 0.0, 1.0, 0.0], prompt: vec![0.0; 4], decode_seen: 100_000.0, prompt_seen: 0.0 };
+        // 1k tokens of the other expert: a 1% share.
+        p.blend(&[0.0, 1.0, 0.0, 1.0], &[0.0; 4], 1_000.0, 0.0, 2, &[true, false]);
+        assert!((p.decode[0] - 0.99).abs() < 1e-3 && (p.decode[1] - 0.01).abs() < 1e-3, "{:?}", p.decode);
+        assert_eq!(&p.decode[2..], &[1.0, 0.0], "a layer this cache does not hold keeps its values");
+        // 100k tokens of the other expert: half.
+        p.blend(&[0.0, 1.0, 0.0, 1.0], &[0.0; 4], 100_000.0, 0.0, 2, &[true, true]);
+        assert!((p.decode[0] - 0.495).abs() < 1e-2, "{:?}", p.decode);
+        assert!((p.decode[2] - 0.5).abs() < 1e-2, "the second layer is held now and blends too");
+    }
+
+    /// The saved prefill routing is kept apart from decode: a prompt's experts do not take over the placement.
+    #[test]
+    fn prefill_routing_is_saved_separately() {
+        let d = std::env::temp_dir().join(format!("strata_pre_{}", std::process::id()));
+        let f = d.join("profile.f32");
+        let mut c = fake(1, 4, 0, Some(f.clone()));
+        c.record(0, &[0, 1]);
+        c.note_decode(2);
+        c.record_prompt(0, &[2, 2, 3, 3]);
+        c.note_prefill(4);
+        c.save_profile().unwrap();
+        let p = load_profile(&f, 1, 4, 0).unwrap();
+        assert_eq!(p.decode, [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(p.prompt, [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!((p.decode_seen, p.prompt_seen), (2.0, 4.0));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
