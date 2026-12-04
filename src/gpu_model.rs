@@ -4096,6 +4096,8 @@ impl<'a> GpuModel<'a> {
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+            // Tokens, not (layer, expert) pairs: `record` is called once per layer.
+            if !fast { cache.note_decode(nt); }
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
