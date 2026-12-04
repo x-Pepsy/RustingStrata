@@ -737,6 +737,8 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let pf = self.pf.as_ref().unwrap();
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
+        // Once per chunk: `record_prompt` sees one layer at a time.
+        if let Some(cache) = self.cache.as_mut() { cache.note_prefill(t); }
         let d = c.hc_n.max(1) * ne;
         let tl2 = std::time::Instant::now();
         let mut pp = Pp::new(&**g)?;

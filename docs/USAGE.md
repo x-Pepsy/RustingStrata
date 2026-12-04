@@ -603,6 +603,30 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
   with routed experts. The log says `warm-up: ... s`.
 - `STRATA_HUGEPAGE=1` made decode slower on a model larger than RAM (about 69-78 against 115 tok/s). Leave it off there.
 
+### The expert routing profile
+
+Where a model's experts do not all fit in VRAM, the placement is learned and kept in
+`%LOCALAPPDATA%\rusting_strata\profile-<arch>-<layers>x<experts>-<tensors>.f32` (`$XDG_CACHE_HOME` or `~/.cache`
+elsewhere). The file holds, per layer, the probability that a token routes to each expert, in two separate tables:
+
+- **decode**, the routing of generated tokens. Placement reads this one: a miss during decode is serial, the CPU
+  computes that expert while the GPU waits.
+- **prefill**, the routing of prompt tokens. It is saved for inspection and for `STRATA_PLACEMENT_MIX`, and it never
+  overrides the decode set, because a prompt of thousands of tokens would otherwise decide where a reply of hundreds
+  routes.
+
+A run blends its routing into the saved table weighted by how many tokens it saw (decode over 200k tokens, prefill
+over 50k), so a long run moves the profile and a short chat barely does, and the file follows a model used for
+months without forgetting it. The profile is written when the run ends and every 20k routed tokens during it, so a
+server that is killed keeps what it learned. Writes go to a temporary file and a rename: a crash leaves the old
+profile, never a corrupt one. The header carries a fingerprint of the model (architecture, layer and expert counts,
+embedding width, name) and its shape: a profile from another model, of another size, or holding a NaN is ignored
+rather than used to sort a placement. A file from an older build (a bare array of counts) is still read, as decode
+counts with a 20k-token prior so the first run blends with it.
+
+`STRATA_FIXED_EXPERTS=1` ignores the profile and never adapts. `STRATA_PLACEMENT_MIX` (default 0) adds that share of
+the prefill probability when the placement is sorted, for a server whose traffic is long prompts with short replies.
+
 ## Test and tuning variables
 
 | Variable | What it does |
