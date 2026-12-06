@@ -190,6 +190,11 @@ fn fnv1a(mut h: u64, b: &[u8]) -> u64 {
 
 /// Identity of the routing this profile describes: the same model in another quant shares it (routing follows the
 /// weights, not their rounding), another model with the same shape does not.
+///
+/// The name is what separates two models of the same shape, and it has to be the base model's: a quantizer renames the
+/// file (`general.name` is "Qwen4 35B A3B GSQ-RCO" where the original says "Qwen4-35B-A3B"), so `general.basename`
+/// comes first and the name is only the fallback for a file that has none. Without this, switching from unsloth's
+/// IQ4_XS to ISTA's GSQ-RCO of the same model started from an empty profile: 17 tok/s against 45 on the same machine.
 fn fingerprint(m: &Model) -> u64 {
     let c = &m.cfg;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -197,7 +202,9 @@ fn fingerprint(m: &Model) -> u64 {
     for v in [c.n_layer as u64, c.n_expert as u64, c.n_expert_used as u64, c.n_embd as u64, c.n_ff_exp as u64] {
         h = fnv1a(h, &v.to_le_bytes());
     }
-    if let Some(s) = m.w.g.get("general.name").ok().and_then(|v| v.as_str()) { h = fnv1a(h, s.as_bytes()); }
+    let name = ["general.basename", "general.name"].iter()
+        .find_map(|k| m.w.g.get(k).ok().and_then(|v| v.as_str()));
+    if let Some(s) = name { h = fnv1a(h, s.as_bytes()); }
     h
 }
 
