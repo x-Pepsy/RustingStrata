@@ -124,21 +124,36 @@ impl Gguf {
     pub fn open_with_ple(path: &Path, moe: MoeOptions, ple: Option<PathBuf>) -> anyhow::Result<Gguf> {
         let mut g = Self::open_one(path, 0, true, moe)?;
         let n = g.meta.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let tag = format!("-00001-of-{n:05}.gguf");
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        // A later shard opened by mistake says so. The name tells it when the shards follow llama.cpp's
+        // `-0000i-of-0000N.gguf`; ISTA's GSQ-RCO names its first shard without the `-00001-of-` suffix, so `split.no`
+        // is the signal there and a name with no `-of-` marker at all is taken as a first shard.
+        let later = g.meta.get("split.no").and_then(Value::as_u64).unwrap_or(0) != 0
+            || (n > 1 && name.contains("-of-") && !name.ends_with(&tag));
+        anyhow::ensure!(!later, "{}: split model; open its first shard (*{tag})", path.display());
         if n > 1 {
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let tag = format!("-00001-of-{n:05}.gguf");
-            let stem = name.strip_suffix(&tag).with_context(|| format!("{}: split model; open its first shard (*{tag})", path.display()))?;
-            for i in 1..n {
-                let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
-                // A shard kept in another folder (unsloth's Qwen4 has the n-gram table alone in the last one): `--ple` names it.
-                if !p.exists() && let Some(q) = &ple { p = q.clone() }
-                let mut s = Self::open_one(&p, i, true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
-                anyhow::ensure!(s.meta.get("split.no").and_then(Value::as_u64).is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
-                g.files.append(&mut s.files);
-                for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
+            // llama.cpp names every shard `-0000i-of-0000N.gguf`. A publisher may instead ship the first one bare and
+            // the others elsewhere: ISTA's GSQ-RCO calls the file `Qwen4-35B-A3B-GSQ-RCO-<ID>.gguf` and keeps the
+            // n-gram table alone in `ngram/`. Then no sibling name can be derived, and `add_ple` below finds the
+            // table by itself (or `--ple` names it).
+            if let Some(stem) = name.strip_suffix(&tag) {
+                for i in 1..n {
+                    let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
+                    // A shard kept in another folder (unsloth's Qwen4 has the n-gram table alone in the last one): `--ple` names it.
+                    if !p.exists() && let Some(q) = &ple { p = q.clone() }
+                    let mut s = Self::open_one(&p, i, true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
+                    anyhow::ensure!(s.meta.get("split.no").and_then(Value::as_u64).is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
+                    g.files.append(&mut s.files);
+                    for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
+                }
             }
         }
         g.add_ple(path, ple)?;
+        // A bare-named first shard leaves the count to `add_ple`, which loads the table as the shard it is; say so
+        // when that did not happen rather than serving a model whose second shard is missing.
+        anyhow::ensure!(g.files.len() >= n,
+            "{}: shard {} of {n} is missing; pass it with --ple (or name the shards `*{tag}`)", path.display(), g.files.len() + 1);
         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
         // pages are not mapped into the process, so its resident size does not grow.
         #[cfg(target_os = "linux")]
@@ -151,7 +166,9 @@ impl Gguf {
 
     /// A Qwen3.8 Flash-Next file without its n-gram table (`-noPLE`) takes the table from another GGUF: `--ple`
     /// (`STRATA_PLE`), else the one file next to the model whose name has "PLE" in it and that holds the table, as
-    /// llama.cpp's `--ple` and Strata load it (issue #127).
+    /// llama.cpp's `--ple` and Strata load it (issue #127). ISTA's GSQ-RCO builds ship the table as the only file of
+    /// an `ngram/` folder, named `Qwen4-35B-A3B-ngram-BF16.gguf` or `…-ngram-Q8_0.gguf`, so that folder is searched
+    /// too and "ngram" counts as a PLE name.
     fn add_ple(&mut self, path: &Path, ple: Option<PathBuf>) -> anyhow::Result<()> {
         const T: &str = "per_layer_token_embd.weight";
         let Some(arch) = self.meta.get("general.architecture").and_then(Value::as_str) else { return Ok(()) };
@@ -162,14 +179,23 @@ impl Gguf {
             Some(p) => p,
             None => {
                 let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
-                    .filter(|p| p.file_name() != path.file_name() && p.extension().is_some_and(|e| e == "gguf")
-                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains("ple"))
-                        && Self::open_one(p, 0, false, MoeOptions::default()).is_ok_and(|g| g.tensors.contains_key(T)))
+                let holds_table = |p: &Path| p.extension().is_some_and(|e| e == "gguf")
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        let n = n.to_ascii_lowercase();
+                        n.contains("ple") || n.contains("ngram")
+                    })
+                    && Self::open_one(p, 0, false, MoeOptions::default()).is_ok_and(|g| g.tensors.contains_key(T));
+                let scan = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+                let mut found: Vec<PathBuf> = scan(dir).into_iter()
+                    .filter(|p| p.file_name() != path.file_name() && holds_table(p))
                     .collect();
+                if found.is_empty() {
+                    found = scan(&dir.join("ngram")).into_iter().filter(|p| holds_table(p)).collect();
+                }
                 found.sort();
                 match found.len() {
-                    0 => bail!("{}: this file has no n-gram table ({T}); put its GGUF (a name with PLE in it) next to the model or pass it with --ple", path.display()),
+                    0 => bail!("{}: this file has no n-gram table ({T}); put its GGUF (a name with PLE or ngram in \
+                        it, or in an ngram/ folder) next to the model or pass it with --ple", path.display()),
                     1 => found.pop().unwrap(),
                     _ => bail!("{}: several n-gram table files next to the model ({}); choose one with --ple", path.display(),
                         found.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>().join(", ")),

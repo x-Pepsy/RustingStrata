@@ -205,6 +205,85 @@ fn split_shard_from_ple() {
     assert_eq!(g.unwrap().tensors.len(), 2);
 }
 
+/// ISTA's GSQ-RCO builds name the first shard `Qwen4-35B-A3B-GSQ-RCO-<ID>.gguf` (no `-00001-of-00002` suffix) and keep
+/// the n-gram table alone in `ngram/`. Nothing can be derived from the name, so the table is found by looking for it,
+/// and the load must not mistake the bare name for a one-shard model.
+#[test]
+fn bare_named_split_takes_its_ngram_table() {
+    let d = std::env::temp_dir().join(format!("strata-{}-bare-split", std::process::id()));
+    std::fs::create_dir_all(d.join("ngram")).unwrap();
+    let p1 = d.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf");
+    let p2 = d.join("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf");
+    let model = shard_with("a", 1.5, |b| {
+        kv_str(b, "general.architecture", "qwen4exp");
+        kv_u32(b, "qwen4exp.ple.heads_per_ngram", 8);
+        2
+    });
+    let table = shard_with("per_layer_token_embd.weight", 2.5, |_| 0);
+    std::fs::write(&p1, &model).unwrap();
+    std::fs::write(&p2, &table).unwrap();
+
+    // Without the table anywhere, the error names it and the flag that fixes it.
+    std::fs::remove_file(&p2).ok();
+    let e = Gguf::open_with_ple(&p1, Default::default(), None).err().unwrap();
+    assert!(format!("{e:#}").contains("--ple"), "{e:#}");
+
+    // With it in `ngram/`, the load finds it by itself and takes the table as the shard it is.
+    std::fs::write(&p2, &table).unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), None).unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert_eq!(g.tensors.len(), 2);
+    assert!(g.tensors.contains_key("per_layer_token_embd.weight"));
+
+    // And `--ple` still names one explicitly, whatever it is called.
+    std::fs::create_dir_all(&d).unwrap();
+    let plain = d.join("table.gguf");
+    std::fs::write(&p1, &model).unwrap();
+    std::fs::write(&plain, &table).unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(plain));
+    std::fs::remove_dir_all(&d).ok();
+    assert_eq!(g.unwrap().tensors.len(), 2);
+}
+
+/// A bare-named split without an n-gram table has nothing to derive the second shard from: the load says which one is
+/// missing rather than reading the file as a complete one-shard model.
+#[test]
+fn bare_named_split_without_a_table_says_which_shard_is_missing() {
+    let d = std::env::temp_dir().join(format!("strata-{}-bare-split-no-ple", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let p1 = d.join("model.gguf");
+    std::fs::write(&p1, shard_with("a", 1.5, |b| { kv_str(b, "general.architecture", "qwen4exp"); 1 })).unwrap();
+    let e = Gguf::open_with_ple(&p1, Default::default(), None).err().unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert!(format!("{e:#}").contains("shard 2 of 2"), "{e:#}");
+}
+
+/// A shard holding one 4-float F32 tensor `name` with `v`, `split.count` 2 and `split.no` 0, plus the metadata `extra`
+/// writes and counts (`shard` above carries only `split.count`, which the n-gram-table loader cannot work from).
+fn shard_with(name: &str, v: f32, extra: impl FnOnce(&mut Vec<u8>) -> u64) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes()); // tensors
+    let n_at = b.len();
+    b.extend(0u64.to_le_bytes()); // kv count, patched below
+    let mut n = 0u64;
+    for (k, val) in [("split.count", 2u32), ("split.no", 0)] {
+        kv_u32(&mut b, k, val);
+        n += 1;
+    }
+    n += extra(&mut b);
+    b[n_at..n_at + 8].copy_from_slice(&n.to_le_bytes());
+    w_str(&mut b, name);
+    b.extend(1u32.to_le_bytes());
+    b.extend(4u64.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    while b.len() % 32 != 0 { b.push(0); }
+    for _ in 0..4 { b.extend(v.to_le_bytes()); }
+    b
+}
+
 #[test]
 fn qwen4exp_config() {
     let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf");
@@ -270,6 +349,7 @@ fn malformed_metadata_must_not_panic() {
 
 /// Minimal Flint file: the config arrays (sliding-window and RoPE patterns) and the sink tensor that marks it.
 fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) { w_str(b, k); b.extend(4u32.to_le_bytes()); b.extend(v.to_le_bytes()); }
+fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) { w_str(b, k); b.extend(8u32.to_le_bytes()); w_str(b, v); }
 fn kv_f32(b: &mut Vec<u8>, k: &str, v: f32) { w_str(b, k); b.extend(6u32.to_le_bytes()); b.extend(v.to_le_bytes()); }
 fn kv_bools(b: &mut Vec<u8>, k: &str, v: &[bool]) {
     w_str(b, k); b.extend(9u32.to_le_bytes()); b.extend(7u32.to_le_bytes());

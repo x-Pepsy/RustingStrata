@@ -50,12 +50,22 @@ and 32 GB RAM:
 path as Qwen3.8-Flash-Next): 40 layers plus the MTP layer, three Gated DeltaNet layers then one full-attention layer, 256 experts a layer
 with 8 routed, hyper-connections (the residual is several streams, mixed before and after every block), a per-layer
 n-gram embedding table, sparse attention that picks the keys a row reads once the context is long, and an MTP layer
-(`--mtp N` drafts N tokens a step, off by default). Pass the `-00001-of-00002` file; the second shard holds the 14.3 GiB
-n-gram table, which stays in RAM.
+(`--mtp N` drafts N tokens a step, off by default). Pass the first shard: the second one holds the n-gram table (14.3 GiB
+at BF16), which stays in RAM.
+
+Unsloth and ISTA-DASLab name the shards differently, and both load:
+
+- llama.cpp's split name, `…-00001-of-00002.gguf` next to `…-00002-of-00002.gguf` (unsloth, ISTA's Qwen3.8-Flash-Next).
+- a bare first shard, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf`, with the table somewhere else (ISTA's Qwen4 builds keep it
+  alone in `ngram/`). Nothing can be derived from the name then, so the table is found by itself: the loader looks for
+  a `.gguf` next to the model, then in `ngram/`, whose name has `ple` or `ngram` in it and that holds
+  `per_layer_token_embd.weight`. Pass it explicitly with `--ple` when several match.
 
 ```bash
 rustingstrata chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
 rustingstrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
+# GSQ-RCO: the table is picked up from ngram/ next to the model
+rustingstrata serve --gpu --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf --ctx 131072 --kv q4
 ```
 
 The file does not fit in 12 GB of VRAM: the most used experts stay on the card and the rest run on the CPU at the same
