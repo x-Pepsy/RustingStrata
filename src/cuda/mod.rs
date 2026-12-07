@@ -2164,6 +2164,9 @@ impl Backend for Gpu {
 
     fn moe_mailbox_optional(&self) -> bool { true }
 
+    // gemvq runs more than 4 rows 4 at a time; each row's sums are the same either way.
+    fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
+
     fn host_share(&self) -> bool { true }
 
     fn host_is_pinned(&self, data: &[u8]) -> bool {
