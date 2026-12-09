@@ -82,6 +82,7 @@ Ryzen 5 7600X and 32 GB RAM.
 | Qwen3.6-35B-A3B UD-IQ4_XS (57% of experts fit in VRAM) | IQ3_S, IQ4_XS, Q6_K, Q8_0 | 94 / 96 tok/s |
 | Qwen3-Next-80B-A3B-Instruct UD-IQ1_S (most experts on the CPU) | IQ1_S to IQ4_NL, Q4_K to Q8_0, BF16 | 92 / 90 tok/s |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS (64 GB in two files, pass the `-00001-of-00002` one; 18% of experts fit in VRAM, and with 32 GB RAM the rest are partly read from disk) | Q2_0, IQ1_M to IQ4_XS, Q6_K, Q8_0, F16, BF16 | 22 / 20 tok/s |
+| Qwen4-35B-A3B GSQ-RCO IQ3_XXS (15.5 GB plus a 21.8 GB n-gram table; 12% of the experts fit in 6 GB of VRAM) | IQ1_M to IQ4_XS, Q4_K to Q6_K, Q8_0, BF16, F32 | 54 tok/s (CUDA; 82 with `--mtp 3`) |
 
 ## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
 
@@ -111,6 +112,29 @@ A request's `reasoning_effort` sets the thinking level of the chat template:
 
 Quality: same top token as llama.cpp (1579b02) at 618 (CPU), 615 (CUDA) and 618 (Vulkan) of 640 steps. llama.cpp
 agrees with itself at 613 of 640. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
+
+### Qwen4-35B-A3B GSQ-RCO (ISTA-DASLab, non-uniform I-quants)
+
+```bash
+rustingstrata serve --gpu --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ctx 131072 --kv q4
+```
+
+The four builds (`IQ2_S`, `Q2_K_XL`, `IQ3_XXS`, `IQ3_S`) assign a different quantization type to every tensor, chosen
+by a budgeted search, so one file holds `IQ1_M` through `IQ4_XS` for the experts and `Q4_K` through `Q8_0` for the
+dense path. The type histogram is mixed, not one type per group, and every type in it runs on the CPU and the GPU.
+
+- Pass the `-00001-of-00002` file. The second file is the 41 GB n-gram table at BF16 (`ngram/` in the repository) or
+  21.8 GB at Q8_0: link or copy one under the build's `-00002-of-00002` name. Without it the load stops and asks for
+  `--ple`, which also takes the table from another folder.
+- The token embedding stays BF16 and the n-gram table on disk, so neither takes VRAM; only the 14.0 GB of routed
+  weights (`IQ3_XXS`) compete with the KV cache for the card.
+- The MTP layer is in the file (`--mtp N`), quantized to Q4_K. On the text of this run it accepted 24 of 24 drafts.
+- The chat template and `reasoning_effort` are the base model's, as above.
+
+Measured on an RTX 2060 6 GB (5.1 GB free), 31 GB RAM, `IQ3_XXS`, `--chunk 1024 --vram-margin 128`: 366 tok/s
+prefill at 1k, 54.3 tok/s decode without MTP and 82.4 with `--mtp 3`. At `--ctx 131072 --kv q4 --chunk 2048` the
+load places 1256 of 10240 experts in 1417 MB. `info` reports `qwen4exp`, 40 layers, 256 experts (8 used), 512-wide
+experts, `n_embd_ple` 128.
 
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
 
