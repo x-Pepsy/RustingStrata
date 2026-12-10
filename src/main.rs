@@ -136,6 +136,29 @@ struct Engine {
     /// --penalty-last-n of the reply. Needs --temp > 0.
     #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 5.0, true))]
     repeat_penalty: f32,
+    /// `serve`: sampling temperature when a request turns thinking on. Unset keeps --temp. Qwen's thinking set is
+    /// 1.0 with --think-top-p 0.95, --think-top-k 20 and no penalties; the flags above are its non-thinking set
+    /// (0.7 / 0.80 / 20 with --presence-penalty 1.5).
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    think_temp: Option<f32>,
+    /// `serve`: top-k when a request turns thinking on. Unset keeps --top-k.
+    #[arg(long)]
+    think_top_k: Option<usize>,
+    /// `serve`: top-p when a request turns thinking on. Unset keeps --top-p.
+    #[arg(long, value_parser = range(0.0, 1.0, true))]
+    think_top_p: Option<f32>,
+    /// `serve`: min-p when a request turns thinking on. Unset keeps --min-p.
+    #[arg(long, value_parser = range(0.0, 1.0, false))]
+    think_min_p: Option<f32>,
+    /// `serve`: presence penalty when a request turns thinking on. Unset keeps --presence-penalty.
+    #[arg(long, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
+    think_presence_penalty: Option<f32>,
+    /// `serve`: frequency penalty when a request turns thinking on. Unset keeps --frequency-penalty.
+    #[arg(long, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
+    think_frequency_penalty: Option<f32>,
+    /// `serve`: repeat penalty when a request turns thinking on. Unset keeps --repeat-penalty.
+    #[arg(long, value_parser = range(0.0, 5.0, true))]
+    think_repeat_penalty: Option<f32>,
     /// How many of the reply's last tokens the repeat, presence and frequency penalties look at (0 = off, -1 = the whole reply).
     #[arg(long, default_value_t = 64, allow_negative_numbers = true)]
     penalty_last_n: i32,
@@ -4810,6 +4833,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
             req.think = think;
             if e.force_sampling { req.drop_sampling(); }
+            // Qwen's thinking set, for a request that ends up thinking: the flags above are its non-thinking set.
+            // A think-* flag left unset keeps the non-thinking value for that field.
+            if req.think.unwrap_or(e.think_default) {
+                if let Some(v) = e.think_temp { req.temperature = Some(v); }
+                if let Some(v) = e.think_top_k { req.top_k = Some(v); }
+                if let Some(v) = e.think_top_p { req.top_p = Some(v); }
+                if let Some(v) = e.think_min_p { req.min_p = Some(v); }
+                if let Some(v) = e.think_presence_penalty { req.presence_penalty = Some(v); }
+                if let Some(v) = e.think_frequency_penalty { req.frequency_penalty = Some(v); }
+                if let Some(v) = e.think_repeat_penalty { req.repeat_penalty = Some(v); }
+            }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
             let log = |last: &serve::Last, experts: &str, drafts: &str| {

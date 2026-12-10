@@ -1,4 +1,3 @@
-{#- tokenizer.chat_template of unsloth/Qwen4-35B-A3B-GGUF, from Qwen/Qwen4-35B-A3B tokenizer-compat (Apache-2.0). -#}
 {#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:
     - tool-result ordering is limited to text-only runs with explicit tool_call_id.
       Media runs keep input order: HF collects media before rendering this template.
@@ -197,9 +196,16 @@
             {%- set reasoning = '' -%}
         {%- endif -%}
         {%- set content = render_content(message.get('content')) | trim -%}
-        {{- '<|im_start|>assistant\n' -}}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {#- Keep prefilled tags outside the assistant loss mask. -#}
+        {%- if effort == 'off' and not reasoning -%}
+            {{- '</think>' -}}
+            {%- set think_completion = '' -%}
+        {%- else -%}
+            {%- set think_completion = reasoning + '</think>' -%}
+        {%- endif -%}
         {%- generation -%}
-        {{- '<think>' + reasoning + '</think>' + content -}}
+        {{- think_completion + content -}}
         {%- if message.get('tool_calls') -%}
             {{- render_tool_calls(message['tool_calls']) -}}
         {%- endif -%}
@@ -219,4 +225,3 @@
         {{- '</think>' -}}
     {%- endif -%}
 {%- endif -%}
-
